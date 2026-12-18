@@ -359,30 +359,44 @@ class Crawler1D:
         )
         return np.array([raw_moments, sgn_moments, l1_moments])
 
-    def crawl_in_direction(
+    def get_in_direction(
         self,
         x_start,
         x_limit,
-        crawl_size,
-        chunk_size,
-        req_consec,
+        crawl_direction,
+    ):
+        is_in_direction = np.where(
+            (self.x >= x_start) & (self.x <= x_limit), True, False
+        )
+        if crawl_direction < 0:
+            is_in_direction = is_in_direction[::-1]
+            forbidden_in_direction = self.is_forbidden[::-1]
+        else:
+            forbidden_in_direction = self.is_forbidden
+        is_in_direction_and_forbidden = np.logical_and(
+            [is_in_direction, forbidden_in_direction], axis=0
+        )
+        if np.any(is_in_direction_and_forbidden):
+            forbidden_cutoff = np.where(is_in_direction_and_forbidden)[
+                0
+            ][0]
+            is_in_direction[forbidden_cutoff:] = False
+        return is_in_direction
+
+    def crawl_in_direction(
+        self,
+        in_direction: np.ndarray,
+        crawl_step: int,
+        chunk_size: int,
+        req_consec: int,
         p_threshold=0.05,
     ):
-        in_direction = np.where(
-            (self.x >= x_start) & (self.x <= x_limit)
-        )[0]
-        if crawl_size < 0:
-            in_direction = in_direction[::-1]
         chunk_step = np.abs(chunk_size)
-
         excess_in_direction = self.excess[in_direction]
         len_in_direction = len(excess_in_direction)
-        if len(excess_in_direction) > 0:
-            _, S_bg = norm.fit(excess_in_direction)
-        else:
-            S_bg = np.nanstd(excess_in_direction)
-
+        _, S_bg = norm.fit(excess_in_direction)
         count, current_pos = 0, 0
+        chunk_pos_list = []
         while count < req_consec:
             if current_pos >= len_in_direction:
                 current_pos = len_in_direction - 1
@@ -395,60 +409,21 @@ class Crawler1D:
             )
             if p_value >= p_threshold:
                 count += 1
-            current_pos += crawl_size
+            chunk_pos_list += [current_pos]
+            current_pos += crawl_step
         final_pos = in_direction[current_pos]
-        return final_pos
-
-    def get_crawl_bounds(
-        self,
-        x_start,
-        x_limits=[None, None],
-        crawl_size=[
-            5,
-            5,
-        ],
-        chunk_size=[5, 5],
-        req_consec=[1, 1],
-        p_threshold=0.05,
-        verbose=False,
-    ):
-        if x_start is None:
-            x_start = self.x[int(len(self.x)) / 2]
-        if x_limits[0] is None:
-            x_limits[0] = self.x[0]
-        if x_limits[1] is None:
-            x_limits[1] = self.x[-1]
-        low_pos = self.crawl_in_direction(
-            x_start,
-            x_limits[0],
-            int(-1 * np.abs(crawl_size[0])),
-            chunk_size[0],
-            req_consec[0],
-            p_threshold,
-        )
-        upp_pos = self.crawl_in_direction(
-            x_start,
-            x_limits,
-            int(1 * np.abs(crawl_size[1])),
-            chunk_size[1],
-            req_consec[1],
-            p_threshold,
-        )
-        in_feature = np.where(
-            (self.idx >= low_pos) & (self.idx <= upp_pos), True, False
-        )
-        if np.any(
-            np.logical_and([in_feature, self.in_background], axis=0)
-        ):
-            if verbose:
-                warnings.warn(
-                    "'is_background' mask is updating", UserWarning
-                )
-                self.is_background = np.logical_or(
-                    [self.is_background, np.logical_not(in_feature)],
-                    axis=0,
-                )
-        return low_pos, upp_pos, in_feature
+        extra_dict = {
+            "in_direction": in_direction,
+            "S_bg": S_bg,
+            "excess_in_direction": excess_in_direction,
+            "chunk_indices": [
+                self.idx[
+                    in_direction[current_pos : current_pos + chunk_step]
+                ]
+                for current_pos in chunk_pos_list
+            ],
+        }
+        return final_pos, extra_dict
 
     def fix_uncertainty(
         self, min_frac_uncertainty=0.1, default_uncertainty=0.0
@@ -472,27 +447,14 @@ class Crawler1D:
         )
 
     def make_measurement_with_samples(
-        self, measure_func, n_samples=100, measure_func_args={}
+        self,
+        measure_func,
+        measure_func_args,
+        sample_output_shape,
     ):
-        if self.samples_y is None:
-            self.samples_y = self.make_monte_carlo_samples(n_samples)
-        else:
-            n_samples = np.shape(self.samples_y)[0]
-        default_measurement = measure_func(
-            self, self.y, **measure_func_args
-        )
-        default_shape = default_measurement.shape
-        sample_output_shape = (n_samples,) + default_shape
         measurement_samples = np.zeros(sample_output_shape)
-        for sample_num in range(n_samples):
+        for sample_num in range(sample_output_shape[0]):
             measurement_samples[sample_num] = measure_func(
                 self, self.samples_y[sample_num], **measure_func_args
             )
-        return default_measurement, measurement_samples
-
-    def regroup_features_and_split_crawler(
-        self, regroup_func, regroup_args={}
-    ):
-        return regroup_func(self, **regroup_args)
-
-
+        return measurement_samples
