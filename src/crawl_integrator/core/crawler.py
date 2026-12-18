@@ -1,6 +1,7 @@
 import numpy as np
 import pandas as pd
 from scipy.stats import norm, chi2
+import warnings
 
 
 class FeatureList(pd.DataFrame):
@@ -86,6 +87,9 @@ class Crawler1D:
         uncertainty=None,
         feature_list=None,
         is_background=None,
+        generate_samples=False,
+        n_samples=100,
+        is_forbidden=None,
     ):
         """_summary_
 
@@ -99,32 +103,75 @@ class Crawler1D:
         sort_idx = np.argsort(x)
         self.x = x[sort_idx]
         self.y = y[sort_idx]
+        self.x_weights = np.gradient(self.x)
+        self.idx = np.arange(len(self.x))
         if uncertainty is None:
             self.uncertainty = np.zeros_like(self.y)
         else:
             self.uncertainty = uncertainty
         if is_background is None:
-            self.is_background = np.where(
-                np.isfinite(self.x)
-                & np.isfinite(self.y)
-                & np.isfinite(self.uncertainty),
-                True,
-                False,
-            )
+            self.reset_background()
         else:
             self.is_background = is_background
+        if is_forbidden is None:
+            self.reset_forbidden()
+        else:
+            self.is_forbidden = is_forbidden
         if feature_list is None:
             self.features = FeatureList([], [])
         else:
-            self.features = feature_list
+            self.features = self.find_features_from_list(feature_list)
+        self.is_background = self.set_background_from_feature_list(
+            self.features
+        )
+        self.background_level = None
+
+        if type(generate_samples) == bool:
+            if generate_samples:
+                self.samples_y = self.make_monte_carlo_samples(
+                    n_samples
+                )
+            else:
+                self.samples_y = None
+        elif type(generate_samples) == int:
+            self.samples_y = self.make_monte_carlo_samples(
+                generate_samples
+            )
+        else:
+            self.samples_y = None
+
+    def reset_background(self):
+        self.is_background = np.where(
+            np.isfinite(self.x)
+            & np.isfinite(self.y)
+            & np.isfinite(self.uncertainty),
+            True,
+            False,
+        )
+
+    def reset_forbidden(self):
+        self.is_forbidden = np.where(
+            np.logical_not(np.isfinite(self.x))
+            | np.logical_not(np.isfinite(self.y))
+            | np.logical_not(np.isfinite(self.uncertainty)),
+            True,
+            False,
+        )
 
     def find_features_from_list(
-        self, feature_list: FeatureList, default_width
+        self,
+        feature_list: FeatureList,
+        default_width,
+        update_features=True,
+        update_args={
+            "overwrite": False,
+            "verify_integrity": True,
+            "keep": "last",
+        },
     ):
         """Given a FeatureList expected within a dataset,
         find which features are within the domain of this
-        crawler's window and update the mask
-        for `is_background`.
+        crawler's window.
 
         Args:
             feature_list (FeatureList): _description_
@@ -152,11 +199,21 @@ class Crawler1D:
         in_window = np.logical_and(
             [above_lower_bound, below_upper_bound]
         )
-        updated_feature_list = feature_list[in_window]
-        return updated_feature_list
+        feature_list_in_bounds = feature_list[in_window]
+        if update_features:
+            self.update_feature_list(self.features, **update_args)
+        return feature_list_in_bounds
 
     def find_features_from_data(
-        self, feature_finder: function, feature_finder_args={}
+        self,
+        feature_finder: function,
+        feature_finder_args={},
+        update_features=True,
+        update_args={
+            "overwrite": False,
+            "verify_integrity": True,
+            "keep": "last",
+        },
     ):
         """Given a functional approach to finding
         features within this dataset, create a FeatureList
@@ -170,7 +227,25 @@ class Crawler1D:
                 procedure of `feature_finder`.
         """
         feature_list = feature_finder(self, **feature_finder_args)
+        if update_features:
+            self.update_feature_list(self.features, **update_args)
         return feature_list
+
+    def update_feature_list(
+        self,
+        feature_list,
+        overwrite=False,
+        verify_integrity=True,
+        keep="last",
+    ):
+        if overwrite:
+            self.features = self.find_features_from_list(feature_list)
+        else:
+            self.features = pd.concat(
+                [self.features, feature_list],
+                verify_integrity=verify_integrity,
+                ignore_index=True,
+            ).drop_duplicates(subset=["ID"], keep=keep)
 
     def find_background_from_data(
         self, background_finder: function, background_finder_args={}
@@ -185,7 +260,6 @@ class Crawler1D:
         self.is_background = background_finder(
             self, **background_finder_args
         )
-        return None
 
     def evaluate_background(self, x_eval):
         """Redefine this method for the specific
@@ -210,24 +284,21 @@ class Crawler1D:
         self.background_level = self.evaluate_background(
             self.x, **evaluate_background_args
         )
-        self.net_y = self.y - self.background_level
+        self.excess = self.y - self.background_level
 
-    def calculate_window_p_value(self, S_bg):
-        # ASKPAT what S_bg is again to decide if it
-        # should be an attribute of the Crawler1D window
-        window_residuals = self.y - self.background_level
-        raw_chisq = np.sum(window_residuals**2)
+    def calculate_chunk_p_value(self, excess_in_chunk, S_bg):
+        raw_chisq = np.sum(excess_in_chunk**2)
         adj_chisq = raw_chisq / (S_bg**2)
-        dof = len(window_residuals)
+        dof = len(excess_in_chunk)
         if dof == 0:
-            return 0.0, np.array([])
+            return 0.0
         p_value = chi2.sf(adj_chisq, df=dof)
-        return float(p_value), window_residuals
+        return float(p_value)
 
     def calculate_moments(
         self,
         feature_masks,
-        net_y,
+        excess,
         max_moment_degree=2,
     ):
         # Using array inputs instead of properties
@@ -238,7 +309,7 @@ class Crawler1D:
         # with True/False entries throughout for array
         # arithmetic to work out (weights where False = 0)
 
-        features_y = net_y[None, :] * feature_masks
+        features_y = excess[None, :] * feature_masks
         features_weights = self.x_weights[None, :] * feature_masks
 
         # ASKPAT why sum of y*w instead of np.trapezoid
@@ -286,4 +357,142 @@ class Crawler1D:
             * features_weights[:, None, :],
             axis=-1,
         )
-        return raw_moments, sgn_moments, l1_moments
+        return np.array([raw_moments, sgn_moments, l1_moments])
+
+    def crawl_in_direction(
+        self,
+        x_start,
+        x_limit,
+        crawl_size,
+        chunk_size,
+        req_consec,
+        p_threshold=0.05,
+    ):
+        in_direction = np.where(
+            (self.x >= x_start) & (self.x <= x_limit)
+        )[0]
+        if crawl_size < 0:
+            in_direction = in_direction[::-1]
+        chunk_step = np.abs(chunk_size)
+
+        excess_in_direction = self.excess[in_direction]
+        len_in_direction = len(excess_in_direction)
+        if len(excess_in_direction) > 0:
+            _, S_bg = norm.fit(excess_in_direction)
+        else:
+            S_bg = np.nanstd(excess_in_direction)
+
+        count, current_pos = 0, 0
+        while count < req_consec:
+            if current_pos >= len_in_direction:
+                current_pos = len_in_direction - 1
+                break
+            excess_in_chunk = excess_in_direction[
+                current_pos : (current_pos) + chunk_step
+            ]
+            p_value = self.calculate_chunk_p_value(
+                excess_in_chunk, S_bg
+            )
+            if p_value >= p_threshold:
+                count += 1
+            current_pos += crawl_size
+        final_pos = in_direction[current_pos]
+        return final_pos
+
+    def get_crawl_bounds(
+        self,
+        x_start,
+        x_limits=[None, None],
+        crawl_size=[
+            5,
+            5,
+        ],
+        chunk_size=[5, 5],
+        req_consec=[1, 1],
+        p_threshold=0.05,
+        verbose=False,
+    ):
+        if x_start is None:
+            x_start = self.x[int(len(self.x)) / 2]
+        if x_limits[0] is None:
+            x_limits[0] = self.x[0]
+        if x_limits[1] is None:
+            x_limits[1] = self.x[-1]
+        low_pos = self.crawl_in_direction(
+            x_start,
+            x_limits[0],
+            int(-1 * np.abs(crawl_size[0])),
+            chunk_size[0],
+            req_consec[0],
+            p_threshold,
+        )
+        upp_pos = self.crawl_in_direction(
+            x_start,
+            x_limits,
+            int(1 * np.abs(crawl_size[1])),
+            chunk_size[1],
+            req_consec[1],
+            p_threshold,
+        )
+        in_feature = np.where(
+            (self.idx >= low_pos) & (self.idx <= upp_pos), True, False
+        )
+        if np.any(
+            np.logical_and([in_feature, self.in_background], axis=0)
+        ):
+            if verbose:
+                warnings.warn(
+                    "'is_background' mask is updating", UserWarning
+                )
+                self.is_background = np.logical_or(
+                    [self.is_background, np.logical_not(in_feature)],
+                    axis=0,
+                )
+        return low_pos, upp_pos, in_feature
+
+    def fix_uncertainty(
+        self, min_frac_uncertainty=0.1, default_uncertainty=0.0
+    ):
+        fix_nan_uncertainty = np.where(
+            np.isfinite(self.uncertainty), False, True
+        )
+        self.uncertainty[fix_nan_uncertainty] = default_uncertainty
+        fix_low_frac_uncertainty = np.where(
+            np.abs(self.uncertainty / self.y) <= min_frac_uncertainty
+        )
+        self.uncertainty[fix_low_frac_uncertainty] = (
+            min_frac_uncertainty * np.abs(self.y)
+        )
+
+    def make_monte_carlo_samples(self, n_samples=100):
+        self.samples_y = np.random.normal(
+            loc=self.y,
+            scale=self.uncertainty,
+            size=(n_samples, len(self.x)),
+        )
+
+    def make_measurement_with_samples(
+        self, measure_func, n_samples=100, measure_func_args={}
+    ):
+        if self.samples_y is None:
+            self.samples_y = self.make_monte_carlo_samples(n_samples)
+        else:
+            n_samples = np.shape(self.samples_y)[0]
+        default_measurement = measure_func(
+            self, self.y, **measure_func_args
+        )
+        default_shape = default_measurement.shape
+        sample_output_shape = (n_samples,) + default_shape
+        measurement_samples = np.zeros(sample_output_shape)
+        for sample_num in range(n_samples):
+            measurement_samples[sample_num] = measure_func(
+                self, self.samples_y[sample_num], **measure_func_args
+            )
+        return default_measurement, measurement_samples
+
+    def regroup_features_and_split_crawler(
+        self, regroup_func, regroup_args={}
+    ):
+        return regroup_func(self, **regroup_args)
+
+
